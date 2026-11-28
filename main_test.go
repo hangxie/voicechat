@@ -19,7 +19,7 @@ func TestMain(m *testing.M) {
 
 func TestHTTP(t *testing.T) {
 	f, cfg := startFake(t, handlers{fakeVoices: func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `["a", "test-voice"]`)
+		_, _ = io.WriteString(w, `{"voices": [{"id": "a"}, {"id": "test-voice"}]}`)
 	}})
 	cfg.trusted = append(cfg.trusted, netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("192.168.0.0/24"))
 	h := newHandler(cfg)
@@ -41,7 +41,9 @@ func TestHTTP(t *testing.T) {
 	if code, body := get("/api/voices", local); code != 200 || !strings.Contains(body, `"default":"test-voice"`) {
 		t.Errorf("voices = %d %s", code, body)
 	}
-	f.set(fakeVoices, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `["a", "b"]`) })
+	f.set(fakeVoices, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"voices": [{"id": "a"}, {"id": "b"}]}`)
+	})
 	if code, body := get("/api/voices", local); code != 200 || !strings.Contains(body, `"default":"a"`) {
 		t.Errorf("voices without the configured one = %d %s", code, body)
 	}

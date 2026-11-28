@@ -187,10 +187,6 @@ func (t *turn) audioEvent(index, part int, chunk string, p audioPiece) (map[stri
 	if !t.timings.has("first_audio") {
 		event["first_audio"] = t.timings.mark("first_audio")
 	}
-	if p.wav != nil {
-		event["format"], event["seconds"], event["rtf"] = "wav", parseFloat(p.seconds), parseFloat(p.rtf)
-		return event, p.wav
-	}
 	event["format"], event["sample_rate"] = "pcm", p.sampleRate
 	event["seconds"] = round2(float64(len(p.pcm)) / 2 / float64(p.sampleRate))
 	return event, p.pcm
@@ -201,11 +197,4 @@ func nullable(s string) any {
 		return nil
 	}
 	return s
-}
-
-func parseFloat(s string) any {
-	if v, err := strconv.ParseFloat(s, 64); err == nil {
-		return v
-	}
-	return nil
 }

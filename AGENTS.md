@@ -7,7 +7,7 @@ Expectations for contributors to the voicechat Go service.
 ## Project Domain Skills
 
 - WebSocket services: one writer per connection, pings, cancelling work when a peer goes away.
-- Streaming HTTP clients: OpenAI-style SSE chat completions, NDJSON audio, multipart uploads.
+- Streaming HTTP clients: OpenAI-style SSE chat completions and speech, multipart uploads.
 - Speech pipelines: STT, LLM, and TTS latency, chunking text for speech, and LLM prefix caching.
 - Chinese, Japanese, Korean, and English text, rune by rune rather than byte by byte.
 

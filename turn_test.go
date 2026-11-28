@@ -14,7 +14,7 @@ func TestTextTurn(t *testing.T) {
 	var llm, tts recorder
 	_, cfg := startFake(t, handlers{
 		fakeLLM:    llm.wrap(sse("Sure, the movie is about", " volleyball. Do you want", " to talk about it?")),
-		fakeTTS:    tts.wrap(ndjson([]byte{1, 0, 2, 0}, []byte{3, 0})),
+		fakeTTS:    tts.wrap(speech([]byte{1, 0, 2, 0}, []byte{3, 0})),
 		fakeHealth: languages("english"),
 	})
 	c := dial(t, cfg)
@@ -86,7 +86,7 @@ func TestAudioTurn(t *testing.T) {
 			_, _ = io.WriteString(w, `{"text": " Good morning. ", "language": "english"}`)
 		},
 		fakeLLM:    sse("Morning!"),
-		fakeTTS:    tts.wrap(ndjson([]byte{1, 0})),
+		fakeTTS:    tts.wrap(speech([]byte{1, 0})),
 		fakeHealth: languages("english", "chinese"),
 	})
 	c := dial(t, cfg)
@@ -152,27 +152,22 @@ func TestTurnFailures(t *testing.T) {
 	}
 }
 
-func TestWAVTurn(t *testing.T) {
+// A TTS that answers a whole clip instead of an event stream fails the chunk; the reply text still arrives.
+func TestNonStreamingTTS(t *testing.T) {
 	_, cfg := startFake(t, handlers{
 		fakeLLM: sse("Hi there."),
 		fakeTTS: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "audio/wav")
-			w.Header().Set("X-RTF", "0.25")
 			_, _ = io.WriteString(w, "RIFFwav")
 		},
 	})
 	c := dial(t, cfg)
 	c.sendJSON(map[string]any{"type": "turn", "id": 15, "text": "hello"})
 	events := c.until(15)
-	if got := types(events); got != "text audio done" {
+	if got := types(events); got != "text error done" {
 		t.Fatalf("events = %s", got)
 	}
-	e := events[1]
-	if e.Format != "wav" || string(e.binary) != "RIFFwav" || e.Text != "Hi there." || e.raw["rtf"] != 0.25 {
-		t.Errorf("audio event = %+v", e)
-	}
-	// A header the backend left out is null rather than zero.
-	if seconds, ok := e.raw["seconds"]; !ok || seconds != nil {
-		t.Errorf("seconds = %v, %v; want null", seconds, ok)
+	if e := events[1]; !strings.Contains(e.raw["message"].(string), "without an event stream") {
+		t.Errorf("error event = %+v", e.raw)
 	}
 }

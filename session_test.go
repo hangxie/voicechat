@@ -213,7 +213,7 @@ func TestCancel(t *testing.T) {
 
 	// The cancelled turn sends nothing more, not even done; the next turn runs normally.
 	f.set(fakeLLM, sse("Okay."))
-	f.set(fakeTTS, ndjson([]byte{1, 0}))
+	f.set(fakeTTS, speech([]byte{1, 0}))
 	c.sendJSON(map[string]any{"type": "turn", "id": 11, "text": "Never mind"})
 	for _, e := range c.until(11) {
 		if e.Turn != 11 {
@@ -231,7 +231,7 @@ func TestNewTurnInterrupts(t *testing.T) {
 		t.Fatalf("first event = %+v", e)
 	}
 	f.set(fakeLLM, sse("Sure."))
-	f.set(fakeTTS, ndjson([]byte{1, 0}))
+	f.set(fakeTTS, speech([]byte{1, 0}))
 	c.sendJSON(map[string]any{"type": "turn", "id": 13, "text": "Actually, something short"})
 	waitClosed(t, aborted, "the interrupted turn's LLM request")
 	for _, e := range c.until(13) {

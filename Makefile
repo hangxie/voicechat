@@ -17,7 +17,7 @@ LDFLAGS		:= -w -s
 # Backends for `make run`; override any of them on the command line or in the environment.
 STT_URL		?= http://localhost:5005/v1
 LLM_URL		?= http://localhost:8080/v1
-TTS_URL		?= http://localhost:5004
+TTS_URL		?= http://localhost:5004/v1
 VOICE_CHAT_HOST	?= 127.0.0.1
 VOICE_CHAT_PORT	?= 5006
 

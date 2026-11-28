@@ -59,7 +59,7 @@ func loadConfig() (config, error) {
 	return config{
 		sttURL:       strings.TrimRight(env("STT_URL", "http://localhost:5005/v1"), "/"),
 		llmURL:       strings.TrimRight(env("LLM_URL", "http://localhost:8080/v1"), "/"),
-		ttsURL:       strings.TrimRight(env("TTS_URL", "http://localhost:5004"), "/"),
+		ttsURL:       strings.TrimRight(env("TTS_URL", "http://localhost:5004/v1"), "/"),
 		sttToken:     os.Getenv("STT_TOKEN"),
 		llmToken:     os.Getenv("LLM_TOKEN"),
 		ttsToken:     os.Getenv("TTS_TOKEN"),

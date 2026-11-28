@@ -7,7 +7,7 @@ Spoken conversation with an LLM in a cloned voice. A browser page records what y
 ```text
 browser ──WSS /ws──► reverse proxy ──► voicechat (127.0.0.1:5006) ──► STT_URL  /audio/transcriptions
    ▲                                          │                  ──► LLM_URL  /chat/completions (streamed)
-   └──── JSON events + binary audio ◄─────────┘                  ──► TTS_URL  /api/tts, one chunk at a time
+   └──── JSON events + binary audio ◄─────────┘                  ──► TTS_URL  /audio/speech, one chunk at a time
 ```
 
 The service is one static binary with the page built in. It holds no models and needs no GPU; every backend is a URL, so each stage can run wherever there is hardware for it. The browser keeps the conversation and sends it with every turn, so the service keeps no state between turns and a restart or reconnect loses nothing.
@@ -18,7 +18,7 @@ Browsers allow microphone access only on HTTPS pages and on `localhost`, so outs
 
 - **STT**: OpenAI's `POST /audio/transcriptions` with `response_format=verbose_json`, whose reply carries `text` and `language` (a lowercase English name such as `chinese`). Any Whisper server with that API works.
 - **LLM**: OpenAI's streamed `POST /chat/completions`, such as llama.cpp's `llama-server`, vLLM, or LiteLLM. Every request sets `chat_template_kwargs.enable_thinking` to false, since thinking would be a long silent pause before the first word.
-- **TTS**: `GET /voices` (a JSON list of voice names), `GET /health` (with `languages`, the languages it accepts), and `POST /api/tts` taking `{"text", "voice", "language", "stream": true}`. A streaming backend answers `application/x-ndjson` with `{"type": "audio", "pcm": <base64 16-bit mono PCM>, "sample_rate": n}` events and a final `{"type": "done"}` or `{"type": "error", "error": "..."}`; any other content type is taken as one whole WAV.
+- **TTS**: OpenAI's speech API as ray-images' TTS and site-up's `mlx-tts-svc` serve it: `GET /audio/voices` (`{"voices": [{"id", "name"}]}`), `GET /health` (with `languages`, the languages it accepts), and `POST /audio/speech` taking `{"input", "voice", "language", "response_format": "pcm", "stream_format": "sse"}`. It answers `text/event-stream` with `speech.audio.delta` events (`audio`: base64 16-bit mono PCM at the `X-Sample-Rate` header's rate, 24 kHz without it) and a final `speech.audio.done`, or an `error` event (`error.message`). A reply that is not an event stream fails the chunk.
 
 [hangxie/ray-images](https://github.com/hangxie/ray-images) serves both speech APIs on CUDA under Ray Serve: Qwen3-TTS voice cloning ([TTS](https://github.com/hangxie/ray-images#tts)) and Whisper ([STT](https://github.com/hangxie/ray-images#stt)).
 
@@ -30,7 +30,7 @@ The model gets up to 80 messages of the conversation; past that the oldest are d
 
 The LLM text is cut into chunks at sentence punctuation as it streams, and each chunk goes to TTS as soon as it is complete. To start playback sooner, the first chunk may also end at a comma once it is 12 characters long. ASCII stops only end a chunk when followed by a space, so `3.14` stays whole. Markdown, links, and emoji are stripped before synthesis because the system prompt does not always stop the model from writing them.
 
-Each chunk is requested with `"stream": true`, and every piece of PCM is forwarded to the page as soon as it is generated; the page schedules each piece right after the previous one, so playback starts well before the whole chunk is synthesized. Pieces travel as raw PCM rather than small WAVs because the browser resamples each decoded WAV on its own, which can click at the joins. Chunks are synthesized one at a time and in order. A busy TTS (409, 429, or 503) is retried for up to 20 seconds before the turn reports a TTS error; the reply text still arrives.
+Each chunk is requested as an SSE stream, and every piece of PCM is forwarded to the page as soon as it is generated; the page schedules each piece right after the previous one, so playback starts well before the whole chunk is synthesized. Pieces travel as raw PCM rather than small WAVs because the browser resamples each decoded WAV on its own, which can click at the joins. Chunks are synthesized one at a time and in order. A busy TTS (429 or 503) is retried for up to 20 seconds before the turn reports a TTS error; the reply text still arrives.
 
 Each turn names its reply language in a note appended to the latest user message rather than in the system prompt, because a change there would invalidate the whole cached prefix and chat templates usually allow a system message only first. The language is Chinese, Japanese, or Korean when the message contains that script, otherwise the STT-detected language, and for typed Latin text just "the language of this message". Without the note, once the history holds a couple of replies in another language (for example after STT mistook speech for English), a small model copies that pattern. The same language goes to TTS when TTS lists it in `/health`, otherwise `auto`.
 
@@ -47,7 +47,7 @@ The page keeps one WebSocket open to `/ws` and reconnects on its own after a res
 - `{"type": "turn", "id": 7, "text": "...", "audio": false, "history": [{"role": "user", "content": "..."}], "voice": "alice"}` starts a turn. With `"audio": true` the next frame is binary and holds the recording as WAV, up to 10 MB. A new turn cancels the one in progress.
 - `{"type": "cancel"}` stops the turn in progress and aborts its LLM and TTS requests.
 
-The server answers with JSON text frames that each carry the `turn` id, so the page drops late events from a cancelled turn: `transcript`, `text` (with `delta`), `audio`, `error` (with `stage`: `request`, `stt`, `llm`, or `tts`), and `done` (with `reply` and `timings`). Every turn that is not cancelled ends with `done`, even after an error. An `audio` event is followed by one binary frame: raw 16-bit mono PCM at `sample_rate` when `format` is `pcm`, or a whole WAV when `format` is `wav`. It also carries `index` (chunk), `part` (piece within the chunk), and on the first piece the chunk's `text`.
+The server answers with JSON text frames that each carry the `turn` id, so the page drops late events from a cancelled turn: `transcript`, `text` (with `delta`), `audio`, `error` (with `stage`: `request`, `stt`, `llm`, or `tts`), and `done` (with `reply` and `timings`). Every turn that is not cancelled ends with `done`, even after an error. An `audio` event is followed by one binary frame of raw 16-bit mono PCM at `sample_rate` (`format` is always `pcm`). It also carries `index` (chunk), `part` (piece within the chunk), and on the first piece the chunk's `text`.
 
 The server pings every 25 seconds, which keeps an idle connection under a proxy's idle timeout and finds dead peers; when a connection drops mid-turn, the turn is cancelled as if interrupted.
 
@@ -63,7 +63,7 @@ Settings are environment variables.
 | `LLM_URL` | `http://localhost:8080/v1` | OpenAI-compatible base URL for `/chat/completions` |
 | `LLM_MODEL` | `qwen3.5-9b-q8-uncensored` | Model ID sent in each LLM request |
 | `LLM_MAX_TOKENS` | `512` | Cap on each reply |
-| `TTS_URL` | `http://localhost:5004` | Base URL of a TTS with the API above |
+| `TTS_URL` | `http://localhost:5004/v1` | Base URL of a TTS with the API above, including its `/v1` |
 | `VOICE` | Unset | Voice for turns that name none; the page defaults to it, else to the first TTS voice, and remembers its own choice |
 | `SYSTEM_PROMPT` | Short, spoken, same-language replies | Replaces the built-in system prompt |
 | `STT_TOKEN`, `LLM_TOKEN`, `TTS_TOKEN` | Unset | Sent as `Authorization: Bearer <token>` to that backend |

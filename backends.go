@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +19,15 @@ import (
 
 const (
 	backendTimeout = 120 * time.Second
-	// A single-slot TTS answers 409 while busy and Ray Serve 503 or 429 when its queue is full; wait this long for a slot.
+	// TTS answers 503 (or 429) while busy, such as during a txt2m4b run; wait this long for a slot.
 	ttsBusyWait = 20 * time.Second
+	// OpenAI's pcm rate, for a TTS that doesn't send X-Sample-Rate.
+	ttsSampleRate = 24000
 	// A failed TTS /health is retried this often rather than on every turn, so an unreachable TTS does not delay turns.
 	languagesRetry = time.Minute
 )
 
-var ttsBusyStatuses = []int{http.StatusConflict, http.StatusTooManyRequests, http.StatusServiceUnavailable}
+var ttsBusyStatuses = []int{http.StatusTooManyRequests, http.StatusServiceUnavailable}
 
 type backendError struct {
 	name    string
@@ -112,8 +115,19 @@ func (b *backends) ttsGet(ctx context.Context, path string, out any) error {
 }
 
 func (b *backends) voices(ctx context.Context) ([]string, error) {
-	var voices []string
-	return voices, b.ttsGet(ctx, "/voices", &voices)
+	var listed struct {
+		Voices []struct {
+			ID string `json:"id"`
+		} `json:"voices"`
+	}
+	if err := b.ttsGet(ctx, "/audio/voices", &listed); err != nil {
+		return nil, err
+	}
+	voices := make([]string, 0, len(listed.Voices))
+	for _, v := range listed.Voices {
+		voices = append(voices, v.ID)
+	}
+	return voices, nil
 }
 
 // ttsLanguages lists the languages TTS accepts, read from its /health once it answers.
@@ -242,26 +256,25 @@ func (b *backends) chat(ctx context.Context, messages []message, onText func(str
 	return scanner.Err()
 }
 
-// audioPiece is synthesized speech: raw 16-bit PCM at sampleRate, or a whole WAV from a backend that does not stream.
+// audioPiece is synthesized speech: raw 16-bit mono PCM at sampleRate.
 type audioPiece struct {
 	pcm        []byte
 	sampleRate int
-	wav        []byte
-	rtf        string
-	seconds    string
 }
 
-// synthesize requests one chunk as a stream and calls onAudio for each piece as it is generated, so playback starts
-// about a second into the chunk instead of after all of it. A backend that answers with a whole WAV still works.
+// synthesize requests one chunk as an SSE stream of PCM (OpenAI's `/audio/speech` with `stream_format: sse`) and calls
+// onAudio for each piece as it is generated, so playback starts about a second into the chunk instead of after all of it.
 func (b *backends) synthesize(ctx context.Context, text, voice, language string, onAudio func(audioPiece)) error {
-	body, _ := json.Marshal(map[string]any{"text": text, "voice": voice, "language": language, "stream": true})
+	body, _ := json.Marshal(map[string]any{
+		"input": text, "voice": voice, "language": language, "response_format": "pcm", "stream_format": "sse",
+	})
 	ctx, cancel := context.WithTimeout(ctx, backendTimeout)
 	defer cancel()
 	deadline := time.Now().Add(ttsBusyWait)
 	var resp *http.Response
 	for {
 		var err error
-		resp, err = b.post(ctx, "TTS", b.cfg.ttsURL+"/api/tts", b.cfg.ttsToken, "application/json", body)
+		resp, err = b.post(ctx, "TTS", b.cfg.ttsURL+"/audio/speech", b.cfg.ttsToken, "application/json", body)
 		var be *backendError
 		if err == nil {
 			break
@@ -276,31 +289,36 @@ func (b *backends) synthesize(ctx context.Context, text, voice, language string,
 		}
 	}
 	defer closeBody(resp)
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson") {
-		wav, err := io.ReadAll(resp.Body)
-		if err == nil {
-			onAudio(audioPiece{wav: wav, rtf: resp.Header.Get("X-RTF"), seconds: resp.Header.Get("X-Audio-Seconds")})
-		}
-		return err
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return &backendError{"TTS", resp.StatusCode, "answered without an event stream"}
+	}
+	sampleRate := ttsSampleRate
+	if rate, err := strconv.Atoi(resp.Header.Get("X-Sample-Rate")); err == nil && rate > 0 {
+		sampleRate = rate
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024)
 	for scanner.Scan() {
-		var event struct {
-			Type       string `json:"type"`
-			PCM        []byte `json:"pcm"` // base64 in JSON
-			SampleRate int    `json:"sample_rate"`
-			Error      string `json:"error"`
+		data, ok := bytes.CutPrefix(scanner.Bytes(), []byte("data:"))
+		if !ok {
+			continue // the blank line ending each event
 		}
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+		var event struct {
+			Type  string `json:"type"`
+			Audio []byte `json:"audio"` // base64 in JSON
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(data, &event); err != nil {
 			return err
 		}
 		switch event.Type {
-		case "audio":
-			onAudio(audioPiece{pcm: event.PCM, sampleRate: event.SampleRate})
+		case "speech.audio.delta":
+			onAudio(audioPiece{pcm: event.Audio, sampleRate: sampleRate})
 		case "error":
-			return &backendError{"TTS", 500, event.Error}
-		case "done":
+			return &backendError{"TTS", 500, event.Error.Message}
+		case "speech.audio.done":
 			return nil
 		}
 	}

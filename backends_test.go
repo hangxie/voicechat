@@ -26,9 +26,9 @@ type fakeBackends struct {
 const (
 	fakeSTT    = "POST /stt/audio/transcriptions"
 	fakeLLM    = "POST /llm/chat/completions"
-	fakeTTS    = "POST /tts/api/tts"
+	fakeTTS    = "POST /tts/audio/speech"
 	fakeHealth = "GET /tts/health"
-	fakeVoices = "GET /tts/voices"
+	fakeVoices = "GET /tts/audio/voices"
 )
 
 func (f *fakeBackends) set(pattern string, h http.HandlerFunc) {
@@ -81,15 +81,16 @@ func sse(deltas ...string) http.HandlerFunc {
 	}
 }
 
-// ndjson answers like a streaming TTS: one audio event per piece of PCM, then done.
-func ndjson(pieces ...[]byte) http.HandlerFunc {
+// speech answers like a streaming TTS: one SSE delta per piece of PCM, then done.
+func speech(pieces ...[]byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		enc := json.NewEncoder(w)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Sample-Rate", "24000")
 		for _, p := range pieces {
-			_ = enc.Encode(map[string]any{"type": "audio", "pcm": p, "sample_rate": 24000})
+			event, _ := json.Marshal(map[string]any{"type": "speech.audio.delta", "audio": p})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
 		}
-		_ = enc.Encode(map[string]any{"type": "done"})
+		_, _ = fmt.Fprint(w, "data: {\"type\": \"speech.audio.done\"}\n\n")
 	}
 }
 
@@ -251,47 +252,55 @@ func TestSynthesize(t *testing.T) {
 	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if r.Header.Get("Authorization") != "Bearer tts-token" || req["text"] != "Hi." || req["voice"] != "v" ||
-			req["language"] != "english" || req["stream"] != true {
+		if r.Header.Get("Authorization") != "Bearer tts-token" || req["input"] != "Hi." || req["voice"] != "v" ||
+			req["language"] != "english" || req["response_format"] != "pcm" || req["stream_format"] != "sse" {
 			t.Errorf("unexpected request %v", req)
 		}
-		ndjson([]byte{1, 2}, []byte{3, 4, 5, 6})(w, r)
+		speech([]byte{1, 2}, []byte{3, 4, 5, 6})(w, r)
 	})
 	pieces, err := collect()
 	if err != nil || len(pieces) != 2 || string(pieces[1].pcm) != "\x03\x04\x05\x06" || pieces[0].sampleRate != 24000 {
 		t.Fatalf("streamed = %+v, %v", pieces, err)
 	}
 
+	// The sample rate comes from X-Sample-Rate, or OpenAI's 24 kHz without it.
 	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "audio/wav")
-		w.Header().Set("X-RTF", "0.31")
-		w.Header().Set("X-Audio-Seconds", "1.5")
-		_, _ = io.WriteString(w, "RIFFwav")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Sample-Rate", "16000")
+		_, _ = fmt.Fprint(w, "data: {\"type\": \"speech.audio.delta\", \"audio\": \"AQI=\"}\n\ndata: {\"type\": \"speech.audio.done\"}\n\n")
 	})
 	pieces, err = collect()
-	if err != nil || len(pieces) != 1 || string(pieces[0].wav) != "RIFFwav" || pieces[0].rtf != "0.31" || pieces[0].seconds != "1.5" {
-		t.Fatalf("wav = %+v, %v", pieces, err)
+	if err != nil || len(pieces) != 1 || pieces[0].sampleRate != 16000 || string(pieces[0].pcm) != "\x01\x02" {
+		t.Fatalf("X-Sample-Rate = %+v, %v", pieces, err)
 	}
 
 	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = fmt.Fprintln(w, `{"type": "error", "error": "out of memory"}`)
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = io.WriteString(w, "RIFFwav")
+	})
+	if _, err = collect(); err == nil || !strings.Contains(err.Error(), "without an event stream") {
+		t.Fatalf("whole WAV = %v", err)
+	}
+
+	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\": \"error\", \"error\": {\"message\": \"out of memory\"}}\n\n")
 	})
 	if _, err = collect(); err == nil || !strings.Contains(err.Error(), "out of memory") {
 		t.Fatalf("error event = %v", err)
 	}
 
 	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = fmt.Fprintln(w, `{"type": "audio", "pcm": "AQI=", "sample_rate": 24000}`)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\": \"speech.audio.delta\", \"audio\": \"AQI=\"}\n\n")
 	})
 	if _, err = collect(); err == nil || !strings.Contains(err.Error(), "without finishing") {
 		t.Fatalf("truncated stream = %v", err)
 	}
 
 	f.set(fakeTTS, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_, _ = fmt.Fprintln(w, `not json`)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: not json\n\n")
 	})
 	if _, err = collect(); err == nil {
 		t.Fatal("malformed stream accepted")
@@ -301,7 +310,7 @@ func TestSynthesize(t *testing.T) {
 func TestSynthesizeBusy(t *testing.T) {
 	var count atomic.Int32
 	f, cfg := startFake(t, nil)
-	f.set(fakeTTS, sequence(&count, status(409, "busy"), status(503, "busy"), ndjson([]byte{1, 2})))
+	f.set(fakeTTS, sequence(&count, status(429, "busy"), status(503, "busy"), speech([]byte{1, 2})))
 	b := newBackends(cfg)
 	pieces := 0
 	if err := b.synthesize(context.Background(), "Hi.", "v", "auto", func(audioPiece) { pieces++ }); err != nil || pieces != 1 {
@@ -319,7 +328,7 @@ func TestSynthesizeBusy(t *testing.T) {
 
 	// A cancel while waiting for a busy TTS ends the wait.
 	count.Store(0)
-	f.set(fakeTTS, sequence(&count, status(409, "busy")))
+	f.set(fakeTTS, sequence(&count, status(503, "busy")))
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -361,7 +370,7 @@ func TestVoices(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer tts-token" {
 			t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
 		}
-		_, _ = io.WriteString(w, `["a", "b"]`)
+		_, _ = io.WriteString(w, `{"voices": [{"id": "a", "name": "a"}, {"id": "b", "name": "b"}]}`)
 	})
 	b := newBackends(cfg)
 	if got, err := b.voices(context.Background()); err != nil || strings.Join(got, ",") != "a,b" {
